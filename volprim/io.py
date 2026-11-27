@@ -406,10 +406,18 @@ def _factorized_ellipsoid_ply_elements(d):
     arrays = {name: np.asarray(d[name], dtype=np.float32).reshape(-1) for name in
               ('column_rotation_angle', 'xz_weight', 'primitive_center_y', 'primitive_scale_y', 'y_weight', 'group_opacity')}
 
+    per_xz_y_weights = d.get('per_xz_y_weights', False)
+
     # reject malformed arrays before writing contiguous per-group factor records.
     widths = {'column_rotation_angle': group_count * xz_count, 'xz_weight': group_count * xz_count,
               'primitive_center_y': group_count * y_count, 'primitive_scale_y': group_count * y_count,
-              'y_weight': group_count * y_count, 'group_opacity': group_count}
+              'y_weight': group_count * y_count * (xz_count if per_xz_y_weights else 1), 'group_opacity': group_count}
+    tilt_names = ('group_tilt_x', 'group_tilt_z')
+    has_tilt = any(name in d for name in tilt_names)
+    if has_tilt:
+        for name in tilt_names:
+            arrays[name] = np.asarray(d[name], dtype=np.float32).reshape(-1)
+            widths[name] = group_count
     if centers.shape != (group_count * xz_count, 2) or scales.shape != centers.shape:
         raise ValueError('FGC XZ centers and scales must have shape (R * J, 2)')
     if any(len(arrays[name]) != width for name, width in widths.items()):
@@ -419,26 +427,37 @@ def _factorized_ellipsoid_ply_elements(d):
     if np.any(scales <= 0) or np.any(arrays['primitive_scale_y'] <= 0) or np.any(arrays['group_opacity'] < 0):
         raise ValueError('FGC requires positive scales and nonnegative group opacity')
     for name, count in (('xz_weight', xz_count), ('y_weight', y_count)):
-        if np.any(arrays[name] < 0) or not np.allclose(arrays[name].reshape(group_count, count).sum(axis=1), 1.0, rtol=1e-5, atol=1e-6):
+        if np.any(arrays[name] < 0) or not np.allclose(arrays[name].reshape(-1, count).sum(axis=1), 1.0, rtol=1e-5, atol=1e-6):
             raise ValueError('FGC mixture weights must be nonnegative and normalized within each group')
 
     # identify the FGC format and store file-wide rendering settings once.
     extent, albedo = _ellipsoid_ply_render_settings(d)
     metadata_fields = [('format_version', 'u4'), ('group_count', 'u4'), ('xz_gaussians_per_group', 'u4'),
                        ('y_gaussians_per_group', 'u4'), ('extent', 'f4'), ('albedo_r', 'f4'), ('albedo_g', 'f4'), ('albedo_b', 'f4')]
-    metadata = np.array([(3, group_count, xz_count, y_count, extent, *albedo)], dtype=metadata_fields)
-    groups = np.empty(group_count, dtype=[('opacity', 'f4')])
-    groups['opacity'] = arrays['group_opacity']
+    version = 5 if per_xz_y_weights else (4 if has_tilt else 3)
+    metadata = np.array([(version, group_count, xz_count, y_count, extent, *albedo)], dtype=metadata_fields)
+    group_fields = ['opacity', 'tilt_x', 'tilt_z'] if has_tilt else ['opacity']
+    groups = np.empty(group_count, dtype=[(name, 'f4') for name in group_fields])
+    for name in group_fields:
+        groups[name] = arrays[f'group_{name}']
 
     # save XZ and Y factors without materializing their Cartesian product.
     xz_fields = ('center_x', 'center_z', 'scale_x', 'scale_z', 'rotation_angle', 'weight')
     xz = np.empty(group_count * xz_count, dtype=[(name, 'f4') for name in xz_fields])
     for name, values in zip(xz_fields, (centers[:, 0], centers[:, 1], scales[:, 0], scales[:, 1], arrays['column_rotation_angle'], arrays['xz_weight'])):
         xz[name] = values
-    y = np.empty(group_count * y_count, dtype=[('center_y', 'f4'), ('scale_y', 'f4'), ('weight', 'f4')])
-    for field, name in (('center_y', 'primitive_center_y'), ('scale_y', 'primitive_scale_y'), ('weight', 'y_weight')):
+    y_fields = [('center_y', 'primitive_center_y'), ('scale_y', 'primitive_scale_y')]
+    if not per_xz_y_weights:
+        y_fields.append(('weight', 'y_weight'))
+    y = np.empty(group_count * y_count, dtype=[(field, 'f4') for field, _ in y_fields])
+    for field, name in y_fields:
         y[field] = arrays[name]
-    return [plyfile.PlyElement.describe(records, name) for name, records in (('metadata', metadata), ('group', groups), ('xz', xz), ('y', y))]
+
+    tables = [('metadata', metadata), ('group', groups), ('xz', xz), ('y', y)]
+    if per_xz_y_weights:
+        # store one weight per xz/y pair while keeping y geometry shared.
+        tables.append(('xz_y', arrays['y_weight'].astype([('weight', 'f4')])))
+    return [plyfile.PlyElement.describe(records, name) for name, records in tables]
 
 
 def ellipsoid_dict_to_ply(d, extras_keys, filename, use_columns_representation=False, use_factorized_columns_representation=False):
@@ -542,6 +561,9 @@ def ellipsoid_dict_to_ply(d, extras_keys, filename, use_columns_representation=F
         ply_elements = [el]
 
     # share the final file write across both representations.
-    comments = ['gfields_fgc_v3'] if use_factorized_columns_representation else (['gfields_columns_v2'] if use_columns_representation else [])
+    comments = ['gfields_columns_v2'] if use_columns_representation else []
+    if use_factorized_columns_representation:
+        version = int(ply_elements[0].data['format_version'][0])
+        comments = [f'gfields_fgc_v{version}']
     plyfile.PlyData(ply_elements, comments=comments).write(filename)
     d['filename'] = filename
